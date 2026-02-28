@@ -1,0 +1,306 @@
+#!/bin/sh
+
+for card in $(lsusb | awk '{print $6}' | uniq); do
+    case "$card" in
+        # 8812AU family
+        "0bda:8812" | "0bda:881a" | "0b05:17d2" | "2357:0101" | "2604:0012")
+            driver=88XXau
+            ht_capab="[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40][TX-STBC][RX-STBC1]"
+            ac_capable=1
+            ;;
+        # 8812EU
+        "0bda:a81a")
+            driver=8812eu
+            ht_capab="[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40][TX-STBC][RX-STBC1][LDPC]"
+            ac_capable=1
+            ;;
+        # 88x2CU
+        "0bda:c812" | "0bda:c82c")
+            driver=88x2cu
+            ht_capab="[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40][TX-STBC][RX-STBC1][LDPC]"
+            ac_capable=1
+            ;;
+
+        # 8733BU (11n only)
+        "0bda:f72b" | "0bda:b733")
+            driver=8733bu
+            ht_capab="[HT40+][HT40-][SHORT-GI-20][SHORT-GI-40]"
+            ac_capable=0
+            ;;
+    esac
+done
+
+ssid=$(fw_printenv -n wlanssid 2>/dev/null || echo OpenIPC)
+pass=$(fw_printenv -n wlanpass 2>/dev/null || echo 12345678)
+chan=$(fw_printenv -n wlanchan 2>/dev/null || echo 157)
+wlanpwr=1250
+region=$(fw_printenv -n wlanregion 2>/dev/null || echo US)
+master=$(fw_printenv -n master_ip 2>/dev/null || echo 192.168.0.10)
+
+route_manager() {
+    MASTER_IP=$master
+
+    eth_carrier_up() {
+        [ -e /sys/class/net/eth0/carrier ] && [ "$(cat /sys/class/net/eth0/carrier)" = "1" ]
+    }
+
+    eth_default_gw() {
+        ip route show 2>/dev/null | awk '$1=="default" && $0 ~ / dev eth0 / {print $3; exit}'
+    }
+
+    wlan_up() {
+        [ -e /sys/class/net/wlan0/operstate ] && [ "$(cat /sys/class/net/wlan0/operstate)" = "up" ]
+    }
+
+    wlan_has_sta() {
+        iw dev wlan0 station dump 2>/dev/null | grep -q '^Station '
+    }
+
+    ping_gw() {
+        ping -c1 -W1 "$1" >/dev/null 2>&1
+    }
+
+    del_default_by_dev() {
+        dev="$1"
+        ip route show 2>/dev/null | awk '$1=="default"' | while read -r line; do
+            line_dev=$(echo "$line" | awk '{for(i=1;i<=NF;i++){if($i=="dev"){print $(i+1); exit}}}')
+            line_gw=$(echo "$line" | awk '{print $3}')
+            [ "$line_dev" = "$dev" ] || continue
+            if [ -n "$line_gw" ]; then
+                ip route del default via "$line_gw" dev "$line_dev" 2>/dev/null
+            else
+                ip route del default dev "$line_dev" 2>/dev/null
+            fi
+        done
+    }
+
+    set_default_wlan() {
+        ip route add default via "$MASTER_IP" dev wlan0 2>/dev/null || route add default gw "$MASTER_IP" dev wlan0
+    }
+
+    eth_ok=0
+    if eth_carrier_up; then
+        eth_gw=$(eth_default_gw)
+        [ -n "$eth_gw" ] && eth_ok=1
+    fi
+
+    wifi_ok=0
+    if wlan_up; then
+        if ping_gw "$MASTER_IP"; then
+            wifi_ok=1
+        elif wlan_has_sta; then
+            wifi_ok=1
+        fi
+    fi
+
+    if [ "$eth_ok" -eq 1 ]; then
+        del_default_by_dev wlan0
+        return 0
+    fi
+
+    if [ "$wifi_ok" -eq 1 ]; then
+        del_default_by_dev eth0
+        if ! ip route show 2>/dev/null | awk '$1=="default"' | grep -q ' dev wlan0 '; then
+            set_default_wlan
+        fi
+        return 0
+    fi
+
+    if ! eth_carrier_up; then
+        del_default_by_dev eth0
+    fi
+    del_default_by_dev wlan0
+}
+
+start_netmon() {
+    if [ -f /var/run/adapter_netmon.pid ]; then
+        pid=$(cat /var/run/adapter_netmon.pid 2>/dev/null)
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+        rm -f /var/run/adapter_netmon.pid
+    fi
+
+    (
+        last=""
+        while true; do
+            cur=$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)
+            if [ "$cur" != "$last" ]; then
+                if [ "$cur" = "1" ] && [ -f /var/run/udhcpc.eth0.pid ]; then
+                    pid=$(cat /var/run/udhcpc.eth0.pid 2>/dev/null)
+                    [ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null
+                    sleep 2
+                fi
+                route_manager
+                last="$cur"
+            fi
+            sleep 2
+        done
+    ) &
+    echo $! > /var/run/adapter_netmon.pid
+}
+
+stop_netmon() {
+    if [ -f /var/run/adapter_netmon.pid ]; then
+        pid=$(cat /var/run/adapter_netmon.pid 2>/dev/null)
+        [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+        rm -f /var/run/adapter_netmon.pid
+    fi
+}
+
+reset_single_ip_dhcp() {
+    iface="$1"
+    [ -n "$iface" ] || iface="wlan0"
+
+    # Single-station AP: force clean handoff for 192.168.0.10.
+    lockdir="/var/run/adapter_dhcp_sync.lock"
+    if ! mkdir "$lockdir" 2>/dev/null; then
+        return 0
+    fi
+    trap 'rmdir "$lockdir" >/dev/null 2>&1' EXIT
+
+    ip neigh del "$master" dev "$iface" >/dev/null 2>&1 || true
+    : > /var/run/udhcpd.leases
+
+    if [ -f /var/run/udhcpd.pid ]; then
+        kill "$(cat /var/run/udhcpd.pid)" >/dev/null 2>&1 || true
+    else
+        killall -q udhcpd >/dev/null 2>&1 || true
+    fi
+
+    tries=0
+    while pidof udhcpd >/dev/null 2>&1 && [ "$tries" -lt 20 ]; do
+        sleep 1
+        tries=$((tries + 1))
+    done
+
+    udhcpd -S /etc/udhcpd.conf >/dev/null 2>&1
+}
+
+set_config() {
+cat <<EOF > /tmp/hostapd.conf
+ctrl_interface=/var/run/hostapd
+interface=wlan0
+ssid=$ssid
+wpa_passphrase=$pass
+hw_mode=a
+channel=157
+country_code=$region
+ieee80211d=1
+ieee80211n=1
+ieee80211ac=1
+require_ht=0
+require_vht=0
+ht_capab=$ht_capab
+wmm_enabled=1
+wpa=2
+rsn_pairwise=CCMP
+auth_algs=1
+ieee8021x=0
+beacon_int=100
+dtim_period=2
+max_num_sta=1
+# single-station handoff tuning: free stale clients quickly
+ap_max_inactivity=20
+disassoc_low_ack=1
+skip_inactivity_poll=0
+EOF
+
+    # If the chipset is 11ac-capable, set up VHT80 on ch 157 (center seg 155).
+    if [ "$ac_capable" = "1" ]; then
+        cat <<EOF >> /tmp/hostapd.conf
+vht_capab=[SHORT-GI-80][RXLDPC]
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=155
+EOF
+    fi
+}
+
+case "$1" in
+    setup)
+        sleep 2
+        if [ -z "$driver" ]; then
+            echo "Wireless module not detected!"
+            exit 1
+        fi
+
+        echo "Detected driver: $driver"
+        if [ "$driver" = "88x2cu" ]; then
+            modprobe "$driver" rtw_regd_src=1 rtw_tx_pwr_by_rate=0 rtw_tx_pwr_lmt_enable=0
+        else
+            modprobe "$driver" rtw_tx_pwr_by_rate=0 rtw_tx_pwr_lmt_enable=0
+        fi
+
+        if echo "$driver" | grep -q "88XXau"; then
+            iw wlan0 set txpower fixed $((-wlanpwr))
+        else
+            iw wlan0 set txpower fixed $wlanpwr
+        fi
+        ;;
+
+    start)
+        /usr/bin/adapter stop
+        set_config
+
+        hostapd /tmp/hostapd.conf -B
+        i=0
+        while [ $i -lt 20 ]; do
+            info="$(iw dev wlan0 info 2>/dev/null)"
+            echo "$info" | grep -q "type AP" && echo "$info" | grep -q "channel" && break
+            i=$((i+1)); sleep 1
+        done
+        echo "$info" | grep -q "type AP" && echo "$info" | grep -q "channel" || exit 1
+
+        hostapd_cli -i wlan0 chan_switch 5 5825 ht
+
+        if [ -x /usr/bin/hostapd_cli ]; then
+            if [ -f /var/run/hostapd_cli.wlan0.pid ]; then
+                kill -9 $(cat /var/run/hostapd_cli.wlan0.pid) 2>/dev/null
+                rm -f /var/run/hostapd_cli.wlan0.pid
+            fi
+            hostapd_cli -B -i wlan0 -a /usr/bin/adapter -r -P /var/run/hostapd_cli.wlan0.pid
+        fi
+
+        udhcpd -S /etc/udhcpd.conf
+        sleep 2
+        route_manager
+        start_netmon
+        ;;
+
+    stop)
+        kill -9 $(pidof udhcpd) 2> /dev/null
+        kill -9 $(pidof hostapd) 2> /dev/null
+        if [ -f /var/run/hostapd_cli.wlan0.pid ]; then
+            kill -9 $(cat /var/run/hostapd_cli.wlan0.pid) 2>/dev/null
+            rm -f /var/run/hostapd_cli.wlan0.pid
+        fi
+        stop_netmon
+        ifconfig wlan0 down
+        [ -e /var/run/hostapd/wlan0 ] && rm -f /var/run/hostapd/wlan0
+        sleep 1
+        route_manager
+        ;;
+
+    route)
+        route_manager
+        ;;
+
+    *)
+        # hostapd_cli action events: <ifname> <event> [args...]
+        if [ -n "$2" ]; then
+            EVENT="$2"
+            case "$EVENT" in
+                AP-STA-CONNECTED*|AP-STA-DISCONNECTED*)
+                    reset_single_ip_dhcp "$1"
+                    route_manager
+                    ;;
+                AP-ENABLED|AP-DISABLED)
+                    route_manager
+                    ;;
+                *)
+                    ;;
+            esac
+            exit 0
+        fi
+        echo "Usage: $0 {setup|start|stop|route}"
+        exit 1
+        ;;
+esac

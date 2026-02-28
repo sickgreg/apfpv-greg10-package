@@ -1,0 +1,102 @@
+#!/bin/sh
+
+detect_sensor() {
+    sensor="$(ipcinfo -s 2>/dev/null || true)"
+    case "$sensor" in
+      imx335*|imx415*)
+          echo "$sensor"
+          return 0
+          ;;
+      *)
+          return 1
+          ;;
+    esac
+}
+
+wait_for_valid_sensor() {
+    timeout="${1:-15}"
+    i=0
+    while [ "$i" -lt "$timeout" ]; do
+        sensor="$(detect_sensor)" && {
+            echo "$sensor"
+            return 0
+        }
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+video_settings() {
+    soc="$(uname -n 2>/dev/null || true)"
+    case "$sensor" in
+      imx335*)
+          size=1920x1440
+          cfg=imx335_greg_fpvVII_colortrans.bin
+          fps=60
+          ;;
+      imx415*)
+          size=1920x1080
+          cfg=imx415_greg_fpvXIX_colortrans.bin
+          fps=60
+          case "$soc" in
+              *ssc30kq*)
+				fps=90
+				size=1280x720
+				;;
+          esac
+          ;;
+      *)
+          size=1920x1080
+          cfg=""
+          fps=60
+          ;;
+    esac
+
+    echo "Sensor reported: $sensor on $soc, applying size=$size fps=$fps cfg=$cfg"
+
+    cli -s .video0.size "$size"
+    [ -n "$cfg" ] && cli -s .isp.sensorConfig /etc/sensors/$cfg
+
+    cli -s .fpv.enabled true
+    cli -s .fpv.noiseLevel 0
+    case "$size" in
+      1920x1440) cli -s .fpv.roiRect 480x0x960x1440 ;;
+      1920x1080) cli -s .fpv.roiRect 480x0x960x1080 ;;
+	  1280x720)  cli -s .fpv.roiRect 320x0x640x720 ;;
+    esac
+    cli -s .fpv.roiQp 0
+    cli -s .outgoing.server udp://192.168.0.10:5600
+    cli -s .video0.gopSize 10
+    cli -s .video0.rcMode cbr
+    cli -s .video0.fps "$fps"
+    cli -s .isp.exposure 10
+    cli -s .video0.codec h265
+}
+
+start() {
+    if [ -e /etc/video.set ]; then
+        echo "video_settings: already initialized (/etc/video.set exists), skipping"
+        return 0
+    fi
+
+    echo "video_settings: waiting up to 15s for valid sensor (imx335/imx415)..."
+    if ! sensor="$(wait_for_valid_sensor 15)"; then
+        echo "video_settings: sensor not ready in time; skipping this boot and leaving /etc/video.set untouched"
+        return 0
+    fi
+
+    video_settings
+    touch /etc/video.set
+    /etc/init.d/S95majestic reload >/dev/null 2>&1 || killall -1 majestic >/dev/null 2>&1 || true
+}
+
+case "$1" in
+    start|"")
+        start
+        ;;
+    *)
+        echo "Usage: $0 {start}"
+        exit 1
+        ;;
+esac
